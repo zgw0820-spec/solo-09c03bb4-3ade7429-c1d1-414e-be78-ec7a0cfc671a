@@ -1,0 +1,12 @@
+# 构建上下文里不需要的东西
+.git/
+.gitignore
+.venv/
+venv/
+__pycache__/
+**/__pycache__/
+*.pyc
+data/
+*.log
+docs/
+TESTING.md

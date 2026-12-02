@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "generator": "scripts/make_samples.py",
+  "fail_first_read": [
+    "bin/firmware.bin"
+  ],
+  "note": "指定条目首次读取时由应用注入一次失败；补算后成功。"
+}

@@ -1,0 +1,37 @@
+services:
+  zip-manifest:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: zip-sha256-batch:1.0.0
+    container_name: zip-sha256-batch
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # 容器内样例目录：直接挂载仓库自带 samples（含故障注入侧车）
+      SAMPLES_DIR: /app/samples
+      # 上传包与清单落盘目录，用命名卷持久化
+      DATA_DIR: /data
+      HOST: 0.0.0.0
+      PORT: "8000"
+      # 演示用每文件额外读取延迟（毫秒），0 关闭；需要肉眼/时序观察并行时可设 300
+      HASH_SLOW_MS: "0"
+    volumes:
+      # 只读挂载宿主样例目录；修改/重新生成样例后重启容器即可生效
+      - ./samples:/app/samples:ro
+      - batch-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4).status==200 else 1)"
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 6
+
+volumes:
+  batch-data:
+    name: zip-sha256-batch-data

@@ -1,0 +1,99 @@
+== E2E 核对开始  BASE_URL=http://127.0.0.1:8124 ==
+服务已就绪：http://127.0.0.1:8124（max_slots=2）
+
+[A] 样包列表与故障侧车
+  PASS  HTTP GET /api/samples -> 200
+  PASS  样包存在 pkg-alpha.zip
+  PASS  样包存在 pkg-beta.zip
+  PASS  样包存在 pkg-gamma.zip
+  PASS  样包存在 pkg-delta-many.zip
+  PASS  样包存在 pkg-epsilon-utf8.zip
+  PASS  beta 故障目标=data/records.csv
+  PASS  gamma 故障目标=bin/firmware.bin
+  PASS  epsilon 故障目标=中文路径
+  PASS  delta 有 8 个条目
+  PASS  首页 HTML 可访问且含批处理台标识
+
+[B] 两包同时等待：跨包轮询派工 + 跨包并行（slow_ms=300）
+  PASS  HTTP POST /api/batches -> 201
+    派工包序列: DBDBDBDBDDDD
+  PASS  两个包都被派工
+  PASS  派工在两包之间多次交替（≥6 次切换）
+  PASS  B 的首个派工出现在 D 前 4 次派工之内
+  PASS  全局并发峰值 ≤ 2（两个执行名额）
+  PASS  全局并发峰值达到 2
+  PASS  存在 delta 与 beta 两包文件同时计算的时间区间
+  PASS  beta 故障文件首次尝试失败
+  PASS  失败原因包含故障注入说明
+  PASS  该故障项标记 fault_triggered
+  PASS  终态调度器 active_slots=0
+
+[C] 单包 8 文件：两个名额同时算两个（slow_ms=300）
+  PASS  HTTP POST /api/batches -> 201
+  PASS  单包 8 文件全部完成
+  PASS  包内存在并发重叠的文件对
+  PASS  包内并发峰值=2
+  PASS  耗时明显短于串行（< 2.0s）
+  PASS  8 个摘要与独立计算一致
+
+[D/E] beta 首次失败 → 清单闸门 → 包级补算 → 摘要保留 + 复核
+  PASS  HTTP POST /api/batches -> 201
+  PASS  首跑：恰好 1 个失败（records.csv）
+  PASS  失败项 attempts=1
+  PASS  HTTP GET /api/batches/batch_6bf9191dc5/packages/pkg_34b70eaf73/manifest?format=json -> 409
+  PASS  HTTP POST /api/batches/batch_6bf9191dc5/packages/pkg_34b70eaf73/retry -> 200
+  PASS  包级补算重新入队 1 项
+  PASS  补算后整包齐备
+  PASS  补算项 attempts=2 且得到摘要
+  PASS  3 个已完成文件的摘要在补算后完全保留
+  PASS  补算后 4 个摘要全部与独立 SHA-256 一致
+  PASS  HTTP GET /api/batches/batch_6bf9191dc5/packages/pkg_34b70eaf73/manifest?format=json -> 200
+  PASS  JSON 清单 content-type
+  PASS  清单 file_count=4 且算法 SHA-256
+  PASS  清单文件名含下载头
+  PASS  清单内哈希与独立计算一致
+  PASS  HTTP GET /api/batches/batch_6bf9191dc5/packages/pkg_34b70eaf73/manifest?format=text -> 200
+  PASS  SHA256SUMS 为 4 行且格式为 '<hash>  <path>'
+  PASS  SHA256SUMS 包含 records.csv 的正确哈希
+
+[E2] gamma：逐文件补算单个失败项
+  PASS  HTTP POST /api/batches -> 201
+  PASS  gamma 仅 firmware.bin 失败
+  PASS  HTTP POST /api/batches/batch_7b71977f62/packages/pkg_a9a8aa9644/items/file_8d0e430714/retry -> 200
+  PASS  单文件补算 requeued=1
+  PASS  逐文件补算后包齐备
+  PASS  gamma 全部摘要独立复核一致
+  PASS  HTTP POST /api/batches/batch_7b71977f62/packages/pkg_a9a8aa9644/items/file_d46dc6d3c1/retry -> 409
+
+[F] 上传 ZIP + 显式故障 + 整批补算
+  PASS  HTTP POST /api/uploads -> 201
+  PASS  上传返回 upload ref
+  PASS  上传保留原始文件名
+  PASS  HTTP POST /api/batches -> 201
+  PASS  上传包按显式故障注入产生 1 个失败
+  PASS  HTTP POST /api/batches/batch_7f30d70e31/retry-failed -> 200
+  PASS  整批补算 requeued=1
+  PASS  整批补算后完成
+  PASS  上传包 5 个摘要独立复核一致
+
+[H] 含目录条目的 ZIP：目录不计入文件，只哈希真实文件
+  PASS  HTTP POST /api/uploads -> 201
+  PASS  HTTP POST /api/batches -> 201
+  PASS  目录条目 dir/ 被跳过
+  PASS  仅含 2 个真实文件
+  PASS  两个文件均完成
+  PASS  目录场景哈希一致 dir/a.txt
+  PASS  目录场景哈希一致 root.txt
+
+[G] 错误路径
+  PASS  HTTP GET /api/batches/no-such-batch -> 404
+  PASS  HTTP POST /api/batches -> 400
+  PASS  HTTP POST /api/batches -> 400
+  PASS  HTTP GET /api/batches/bx/packages/py/manifest -> 404
+
+================================================================
+  计时 | B 两包轮询批次（12 文件, slow=300ms）端到端 1.82s
+  计时 | C 单包 8 文件（slow=300ms）端到端 1.22s；串行下界约 2.40s，两名额约 1.20s
+================================================================
+E2E 结果：73 通过，0 失败
+ALL E2E CHECKS PASSED

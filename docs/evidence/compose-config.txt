@@ -1,0 +1,49 @@
+name: workspace
+services:
+  zip-manifest:
+    build:
+      context: /workspace
+      dockerfile: Dockerfile
+    container_name: zip-sha256-batch
+    environment:
+      DATA_DIR: /data
+      HASH_SLOW_MS: "0"
+      HOST: 0.0.0.0
+      PORT: "8000"
+      SAMPLES_DIR: /app/samples
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4).status==200 else 1)
+      timeout: 5s
+      interval: 10s
+      retries: 6
+      start_period: 5s
+    image: zip-sha256-batch:1.0.0
+    networks:
+      default: null
+    ports:
+      - mode: ingress
+        target: 8000
+        published: "8000"
+        protocol: tcp
+    restart: unless-stopped
+    volumes:
+      - type: bind
+        source: /workspace/samples
+        target: /app/samples
+        read_only: true
+        bind:
+          create_host_path: true
+      - type: volume
+        source: batch-data
+        target: /data
+        volume: {}
+networks:
+  default:
+    name: workspace_default
+volumes:
+  batch-data:
+    name: zip-sha256-batch-data
