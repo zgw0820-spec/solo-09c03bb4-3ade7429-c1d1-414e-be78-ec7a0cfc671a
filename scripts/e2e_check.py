@@ -12,7 +12,12 @@
   D. 指定文件首次读取失败 → 清单 409 闸门；
   E. 包级/单文件/整批补算：只重算失败项，已算摘要原样保留，补算后清单可下载且哈希独立复核一致；
   F. 上传 ZIP + 显式故障注入 + 整批补算；
-  G. 页面与错误路径。
+  G. 页面与错误路径；
+  H. 含目录条目的 ZIP 只哈希真实文件；
+  I. 读取途中转交：在跑继续算、待派随包走、不重复派工、原批移除统计、
+     接手批下载清单、重复转交幂等返回同一新批次；
+  J. 失败项/已算摘要随包转交，接手人在新批补算并下载；原批留一包保护
+     （409）与不存在资源 404。
 """
 
 from __future__ import annotations
@@ -462,6 +467,161 @@ def scenario_error_paths() -> None:
     http("GET", "/api/batches/bx/packages/py/manifest", expect_status=404)
 
 
+def scenario_handoff_mid_read() -> None:
+    print("\n[I] 读取途中转交：待派/在跑随包走、摘要与失败保留、不重复派工")
+    # delta（8 文件，无故障）+ beta（4 文件，records.csv 首次读失败），
+    # 300ms/文件制造“读取途中”窗口。
+    status, batch, _ = http("POST", "/api/batches", {
+        "packages": [{"ref": "sample:pkg-delta-many.zip"},
+                     {"ref": "sample:pkg-beta.zip"}],
+        "slow_ms": 300,
+    }, expect_status=201)
+    bid = batch["id"]
+    delta = find_pkg(batch, "delta-many")
+
+    # 轮询到 delta 至少一个文件 running 再转交
+    saw_running = False
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        _, cur, _ = http("GET", f"/api/batches/{bid}")
+        dp = find_pkg(cur, "delta-many")
+        if any(it["status"] == "running" for it in dp["items"]):
+            saw_running = True
+            break
+        time.sleep(0.05)
+    check("转交前 delta 已有文件在读取", saw_running)
+
+    st, resp, _ = http("POST",
+                       f"/api/batches/{bid}/packages/{delta['id']}/transfer",
+                       expect_status=201)
+    nb_id = resp["new_batch_id"]
+    handover_url = resp["handover_url"]
+    check("转交返回接手链接且指向新批次",
+          handover_url == f"/?batch={nb_id}", handover_url)
+    check("首次转交非幂等标记", resp.get("idempotent") is False)
+    check("转交搬迁了等待中的任务（含待派文件）",
+          resp["rehomed_tasks"] >= 1, str(resp.get("rehomed_tasks")))
+
+    # 原批立即不再统计该包
+    _, src_after, _ = http("GET", f"/api/batches/{bid}")
+    check("原批只剩 beta 一包",
+          len(src_after["packages"]) == 1 and "beta" in src_after["packages"][0]["name"],
+          str([p["name"] for p in src_after["packages"]]))
+    check("原批总数不再含 delta 的 8 个文件",
+          src_after["counts"]["total"] == 4, str(src_after["counts"]))
+
+    # 接手批：在跑文件继续算完，最终 8 文件全 done，且无重派（attempts 全 1）
+    new_final = wait_batch(nb_id, timeout=30)
+    npkg = find_pkg(new_final, "delta-many")
+    check("接手批 delta 8 文件全部完成",
+          npkg["complete"] and npkg["counts"]["done"] == 8, str(npkg["counts"]))
+    check("转交不重复派工：8 文件 attempts 全为 1",
+          all(it["attempts"] == 1 for it in npkg["items"]),
+          str([it["attempts"] for it in npkg["items"]]))
+    check("接手批 source_batch_id 指回原批",
+          new_final.get("source_batch_id") == bid, str(new_final.get("source_batch_id")))
+    expected = expected_hashes("pkg-delta-many.zip")
+    check("接手批 8 个摘要与独立 SHA-256 一致",
+          all(it["sha256"] == expected[it["path"]] for it in npkg["items"]))
+    # 接手批可下载清单
+    st, manifest, _ = http("GET",
+                           f"/api/batches/{nb_id}/packages/{npkg['id']}/manifest?format=json",
+                           expect_status=200)
+    check("接手批清单可下载且 file_count=8",
+          isinstance(manifest, dict) and manifest.get("file_count") == 8)
+
+    # 原批的 beta 照常处理：失败保留，补算后完成，且与转交互不干扰
+    src_final = wait_batch(bid, timeout=30)
+    bpkg = find_pkg(src_final, "beta")
+    check("原批 beta 保留 1 个失败状态",
+          bpkg["counts"]["failed"] == 1, str(bpkg["counts"]))
+    _, r2, _ = http("POST", f"/api/batches/{bid}/packages/{bpkg['id']}/retry",
+                    expect_status=200)
+    check("原批补算仍可用 requeued=1", r2.get("requeued") == 1)
+    src_done = wait_batch(bid, timeout=30)
+    check("原批补算后正常完成", src_done["status"] == "completed", src_done["status"])
+
+    # 重复转交同一包：串行再来一次，返回同一个新批次
+    st, again, _ = http("POST",
+                        f"/api/batches/{bid}/packages/{delta['id']}/transfer",
+                        expect_status=200)
+    check("重复转交命中幂等（200 + idempotent）",
+          again.get("idempotent") is True and again["new_batch_id"] == nb_id,
+          str(again.get("new_batch_id")))
+    check("幂等转交不搬迁任何任务", again.get("rehomed_tasks") == 0)
+
+
+def scenario_handoff_failed_and_protection() -> None:
+    print("\n[J] 失败项随包转交后接手补算 + 原批留一包保护 + 404")
+    # gamma（firmware.bin 首次读失败）+ alpha
+    status, batch, _ = http("POST", "/api/batches", {
+        "packages": [{"ref": "sample:pkg-gamma.zip"},
+                     {"ref": "sample:pkg-alpha.zip"}],
+        "slow_ms": 0,
+    }, expect_status=201)
+    bid = batch["id"]
+    final = wait_batch(bid, timeout=30)
+    gamma = find_pkg(final, "gamma")
+    check("gamma 首跑保留 1 个失败", gamma["counts"]["failed"] == 1,
+          str(gamma["counts"]))
+    failed_before = next(it for it in gamma["items"] if it["status"] == "failed")
+    done_before = {it["id"]: it["sha256"] for it in gamma["items"]
+                   if it["status"] == "done"}
+
+    st, resp, _ = http("POST",
+                       f"/api/batches/{bid}/packages/{gamma['id']}/transfer",
+                       expect_status=201)
+    nb_id = resp["new_batch_id"]
+    new_final = wait_batch(nb_id, timeout=30)
+    ng = find_pkg(new_final, "gamma")
+    check("失败状态随包转交（接手批仍 1 failed）",
+          ng["counts"]["failed"] == 1, str(ng["counts"]))
+    check("已算摘要随包保留（按 item id 不变）",
+          all(next(it for it in ng["items"] if it["id"] == iid)["sha256"] == h
+              for iid, h in done_before.items()))
+    failed_now = next(it for it in ng["items"] if it["status"] == "failed")
+    check("失败项身份与错误信息保留",
+          failed_now["id"] == failed_before["id"]
+          and failed_now.get("error") == failed_before.get("error"))
+
+    # 接手人从新批补算
+    st, rr, _ = http("POST",
+                     f"/api/batches/{nb_id}/packages/{ng['id']}/retry",
+                     expect_status=200)
+    check("接手批补算 requeued=1", rr.get("requeued") == 1)
+    done_new = wait_batch(nb_id, timeout=30)
+    ng2 = find_pkg(done_new, "gamma")
+    check("接手批补算后齐备", ng2["complete"], str(ng2["counts"]))
+    expected = expected_hashes("pkg-gamma.zip")
+    check("接手批全部摘要独立复核一致",
+          all(it["sha256"] == expected[it["path"]] for it in ng2["items"]))
+    # 接手批下载 SHA256SUMS
+    st, text, _ = http("GET",
+                       f"/api/batches/{nb_id}/packages/{ng2['id']}/manifest?format=text",
+                       expect_status=200)
+    check("接手批 SHA256SUMS 含固件正确哈希",
+          f"{expected['bin/firmware.bin']}  bin/firmware.bin"
+          in (text.decode() if isinstance(text, bytes) else str(text)))
+
+    # 原批只剩 alpha 一包：再转交必须 409，且仍由原批处理
+    alpha = find_pkg(wait_batch(bid, timeout=30), "alpha")
+    st, err, _ = http("POST",
+                      f"/api/batches/{bid}/packages/{alpha['id']}/transfer",
+                      expect_status=409)
+    check("仅剩一包转交返回 409 且带错误码",
+          isinstance(err, dict) and err.get("code") == "BATCH_MUST_KEEP_ONE", str(err))
+    still = wait_batch(bid, timeout=30)
+    check("被拒后 alpha 仍在原批且正常完成",
+          len(still["packages"]) == 1 and still["status"] == "completed",
+          str(still["status"]))
+
+    # 不存在的包/批次转交 → 404
+    http("POST", f"/api/batches/{bid}/packages/pkg_nonexistent/transfer",
+         expect_status=404)
+    http("POST", "/api/batches/batch_nonexistent/packages/p/transfer",
+         expect_status=404)
+
+
 def main() -> int:
     print(f"== E2E 核对开始  BASE_URL={BASE_URL} ==")
     wait_health()
@@ -473,6 +633,8 @@ def main() -> int:
     scenario_upload_and_retry_all()
     scenario_directory_entries()
     scenario_error_paths()
+    scenario_handoff_mid_read()
+    scenario_handoff_failed_and_protection()
     print("\n" + "=" * 64)
     for t in TIMINGS:
         print("  计时 | " + t)

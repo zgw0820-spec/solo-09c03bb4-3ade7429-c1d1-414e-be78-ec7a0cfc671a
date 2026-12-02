@@ -9,8 +9,9 @@
 - 后端：Python 3.11 + Flask 3.0.3 + gunicorn 23.0.0，仅用标准库处理 ZIP/哈希/线程。
 - 前端：单个 `templates/index.html`，原生 HTML/CSS/JS，无构建步骤、无外部 CDN。
 - 部署：`docker compose up --build` 即可启动（见下）。
-- 验证：调度单测 10/10、端到端 73/73（Flask 直跑与 gunicorn 各一轮），
-  并与 `unzip`+`sha256sum` 独立交叉核对一致。详见 [`docs/TEST_RESULTS.md`](docs/TEST_RESULTS.md)。
+- 验证：调度单测 10/10、转交单测 45/45、端到端 111/111（gunicorn 单 worker
+  多线程，Docker 入口同款命令），并与 `unzip`+`sha256sum` 独立交叉核对一致。
+  详见 [`docs/TEST_RESULTS.md`](docs/TEST_RESULTS.md)。
 
 ## 需求与实现对照
 
@@ -25,6 +26,7 @@
 | 两包都在等摘要时都要继续派工 | `FairQueue._pick_locked` 按**包级 round-robin 游标**派工（选中一包后游标移到下一包），单测严格序列 `A1,B1,A2,B2,...`；E2E 实测跨包时间重叠与交替派工 |
 | 网页显示各文件处理状态 | 每秒轮询 `GET /api/batches/<id>`；每行显示 待算/计算中/已完成/读取失败、尝试次数、完整哈希（点击复制）、起止时间、错误原因；另有汇总进度条、名额占用、调度事件日志 |
 | 只补算读取失败的文件、保留已算摘要 | 包级 / 单文件 / 整批三个补算端点；只把 `status=failed` 的项重置入队，done 项及其 `sha256` 不触碰。E2E 断言补算前后 3 个已完成摘要按 item id 完全不变 |
+| **处理中把单个 ZIP 转交给另一组** | 包卡片「📤 转交给另一组」→ `POST /api/batches/<id>/packages/<pid>/transfer`：整包（文件项/摘要/失败状态原样）移入一个新接手批次并返回接手链接 `/?batch=<新批>`；原批至少留一包（否则 409）；重复转交同一包幂等返回**同一个新批次**。详见下节「单包转交（handoff）语义」 |
 | 每包摘要齐了才开放清单下载 | 前端未齐时渲染禁用的「🔒 清单下载（摘要未齐）」；后端 `manifest_bytes` 对未齐包返回 **409**（E2E 覆盖闸门） |
 | Docker Compose 启动 | `Dockerfile`（python:3.11-slim + gunicorn）+ `docker-compose.yml`（端口 8000、样例只读挂载、`batch-data` 卷、健康检查） |
 | 样例可让指定文件首次读取失败 | `scripts/make_samples.py` 生成 5 个确定性样包；故障由 `<zip>.faults.json` 侧车声明，`FaultyEntryStream` 在首次读取时注入一次 `InjectedReadError`，补算即恢复 |
@@ -44,7 +46,8 @@
 │   ├── e2e_check.py            # 73 项端到端核对（纯标准库，打运行中的服务）
 │   └── verify_manifest.py      # 接收方 CLI：用 JSON/SHA256SUMS 清单核对 ZIP 内每个文件
 ├── tests/
-│   └── test_fair_scheduler.py  # 调度核心 10 项单测
+│   ├── test_fair_scheduler.py  # 调度核心 10 项单测
+│   └── test_handoff.py         # 单包转交 45 项集成测试（途中转交/幂等/留一包/名额共享）
 ├── samples/                     # 随仓样例包（约 0.9MB）+ *.faults.json 侧车 + README
 ├── docs/
 │   ├── TEST_RESULTS.md         # 实测报告（含命令、数据、缺陷修复记录）
@@ -113,8 +116,10 @@ python3 scripts/make_samples.py             # 生成 samples/（仓库已附带�
      失败原因；失败行可点「补算此文件」；
    - 包底部「♻️ 补算失败项 (n)」只重算该包失败文件；
      全部齐备后出现「⬇️ 下载清单 JSON」与「⬇️ SHA256SUMS」；
+   - 「📤 转交给另一组」把该包单独移到新接手批次，成功后页面展示
+     接手链接（可复制/直接打开），重复点击始终返回同一个新批次；
    - 顶部「♻️ 全部补算失败项」跨包重算；「🧾 调度与事件日志」可查看
-     派工/完成/失败/补算/清单就绪事件与派工序号。
+     派工/完成/失败/补算/转交/清单就绪事件与派工序号。
 4. 刷新页面可用 `?batch=<batch_id>` 恢复查看当前进程内批次。
 
 ## HTTP API 摘要
@@ -131,6 +136,7 @@ python3 scripts/make_samples.py             # 生成 samples/（仓库已附带�
 | POST | `/api/batches/<id>/retry-failed` | 整批补算所有失败项 |
 | POST | `/api/batches/<id>/packages/<pid>/retry` | 补算某包全部失败项 |
 | POST | `/api/batches/<id>/packages/<pid>/items/<iid>/retry` | 补算单个失败项（非 failed → 409） |
+| POST | `/api/batches/<id>/packages/<pid>/transfer` | 把该包单独转交到新接手批次（幂等：首次 201、重复 200）；原批仅剩此包 → 409；返回 `new_batch_id`、`handover_url`、`rehomed_tasks` |
 | GET | `/api/batches/<id>/packages/<pid>/manifest?format=json\|text` | 下载清单；未齐套 → 409 |
 
 `ref` 取值：`sample:<samples 目录下的文件名>` 或 `upload:<上传返回的 id>`。
@@ -184,6 +190,29 @@ python scripts/verify_manifest.py 交接包.zip pkg-beta.SHA256SUMS        # 文
 - **补算不重算**：重试端点只挑选 `status==failed` 的项重新入队并清空
   当次错误/计时；done 项无任何写操作，摘要天然保留。
 
+## 单包转交（handoff）语义与实现
+
+批次处理过程中，可把任意一个 ZIP 包单独转交给另一组。后端方法
+`BatchManager.transfer_package`（`app/core.py`）与端点
+`POST /api/batches/<id>/packages/<pid>/transfer` 保证以下语义：
+
+| 需求 | 实现方式 |
+| --- | --- |
+| 选中的 ZIP 单独移到**新批次**，给出接手人可打开的链接 | 每次转交新建一个独立 `Batch`（`source_batch_id` 回指来源批），返回 `new_batch_id` 与 `handover_url=/?batch=<新批>`；页面刷新即可用该链接打开接手批，包卡片标注「转交接手自 …」 |
+| 原批至少留一包 | 源批次只剩该包时抛 `PermissionError` → HTTP **409**（`code=BATCH_MUST_KEEP_ONE`），任何状态改动前拒绝，失败仍由原批处理 |
+| 保留已有摘要和失败状态 | 迁移的是**同一个 `Package` 对象及其全部 `FileItem`**：done 项的 `sha256`、failed 项的 `error/last_error/attempts/fault_triggered` 均不触碰；测试按 item id 逐项比对前后完全一致 |
+| 正在读的文件继续算 | 已被 worker 取走的任务不在队列里；`BatchManager` 维护包级索引 `_package_index/_package_batch_index`，worker 每次按**包 id 的当前归属**定位批次，在跑文件读完直接落到接手批，不中断、不重派（实测 attempts 全为 1） |
+| 待派文件与已受理补算随包转交 | `FairQueue.rehome` 把旧包 deque 中**尚未派工**的任务（待派 + 补算重入队项）整体搬到新包 deque，并改写 `Task.batch_id`；任务一一移动、不新增不复制，转交本身**不重复派工** |
+| 其余包照常处理 | 只动被转交的包；源批其他包的队列、状态、计数不受影响 |
+| 新旧批共用两个名额 | 两批挂在同一个全局 `FairQueue` 与同一对 worker 线程上，转交前后 `max_slots=2` 不变，实测全局并发峰值始终 ≤ 2 |
+| 转交成功后原批不再统计这份包 | 包从 `source_batch.packages` 删除，`Batch.counts()` 只统计当前批次内的包；E2E 断言原批 `total` 立即减少 |
+| 接手人从新批补算并下载清单 | 接手批页面具备同样的补算按钮与清单闸门；补算成功后 JSON / `SHA256SUMS` 均从新批端点下载 |
+| 重复转交同一包返回同一个新批次 | `BatchManager._transfers[package_id]` 记录已生成的接手批；重复请求（含并发双击）走幂等路径返回同一 id（首次 201、后续 200，`idempotent=true`，`rehomed_tasks=0`），实测并发双击只建一个新批 |
+| 失败时仍由原批处理 | 所有前置校验（批次/包存在 404、留一包 409）都在任何状态变更之前抛出；异常路径不搬迁、不入队、不改索引 |
+
+双侧均写审计事件：源批 `package_transferred_out`、接手批
+`package_transferred_in` 与 `batch_created(via=handoff)`，页面事件日志可见。
+
 ## 环境变量
 
 | 变量 | 默认 | 说明 |
@@ -198,8 +227,9 @@ python scripts/verify_manifest.py 交接包.zip pkg-beta.SHA256SUMS        # 文
 ```bash
 .venv/bin/python -m py_compile app/*.py scripts/*.py tests/*.py
 .venv/bin/python tests/test_fair_scheduler.py                 # 10/10
+.venv/bin/python tests/test_handoff.py                        # 45/45（转交语义）
 # 启动服务后：
-BASE_URL=http://127.0.0.1:8000 .venv/bin/python scripts/e2e_check.py   # 73/73
+BASE_URL=http://127.0.0.1:8000 .venv/bin/python scripts/e2e_check.py   # 111/111
 /tmp/docker-compose -f docker-compose.yml config             # 配置校验（或 docker compose config）
 ```
 
@@ -209,11 +239,13 @@ BASE_URL=http://127.0.0.1:8000 .venv/bin/python scripts/e2e_check.py   # 73/73
 ## 未完成项与已知限制
 
 1. **本沙箱未实际运行 `docker compose up --build`**：环境无 Docker daemon、
-   无 root、禁止用户命名空间。已完成的替代验证：Compose 文件通过官方
-   compose v2 `config` 校验；`Dockerfile` 依赖按 `requirements.txt` 锁定版本
-   在 Python 3.11 venv 安装；Docker 的启动命令（gunicorn 单 worker/gthread/
-   0.0.0.0:8000）已在本机原样冒烟并跑通 73 项 E2E。在有 Docker 的机器上
-   建议首次执行 `docker compose up --build` 做一次确认。
+   无 root、禁止用户命名空间，且本次环境中连 `docker`/`docker-compose`
+   二进制都不存在，无法执行 `compose config` 校验。已完成的替代验证：
+   `Dockerfile` 依赖按 `requirements.txt` 锁定版本在 Python 3.11 venv 安装；
+   Docker 的启动命令（gunicorn 单 worker/gthread/0.0.0.0:8000）已在本机原样
+   冒烟并跑通全部 111 项 E2E。本次未改动 `Dockerfile`/`docker-compose.yml`，
+   上一轮已通过官方 compose v2 `config` 校验（见 `docs/evidence/`）。
+   在有 Docker 的机器上建议首次执行 `docker compose up --build` 做一次确认。
 2. **批次状态为进程内存态**：服务重启后批次/文件状态清空（已落盘的清单
    JSON 与 `data/uploads` 文件仍在，但页面不恢复历史批次）；页面支持
    `?batch=` 仅在同一进程生命周期内恢复。未做 SQLite/持久化与历史列表。
@@ -228,5 +260,8 @@ BASE_URL=http://127.0.0.1:8000 .venv/bin/python scripts/e2e_check.py   # 73/73
    上传大小上限 512MiB，哈希分块、内存占用平稳）。
 6. 前端为轮询（1s）而非 SSE/WebSocket；文件量极大（数千项）时
    快照 JSON 会随轮询重复传输，可按需改为增量/SSE。
-7. 未提交 git commit（按约定仅在明确要求时提交）；全部改动目前在
+7. 转交关系（来源批/接手批/幂等记录）与批次一样保存在进程内存中，
+   服务重启后同样丢失；转交只支持“源批 → 一个接手批”的单跳模型，
+   接手批内的包可继续补算/下载，但未实现把接手批再转回或多级流转。
+8. 未提交 git commit（按约定仅在明确要求时提交）；全部改动目前在
    `main` 工作区，可随时 review 或提交。

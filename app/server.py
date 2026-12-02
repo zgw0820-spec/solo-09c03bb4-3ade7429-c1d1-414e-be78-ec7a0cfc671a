@@ -150,6 +150,19 @@ def create_app() -> Flask:
         except KeyError:
             return jsonify({"error": "批次、包或文件不存在"}), 404
 
+    # ----------------------------------------------------------------- handoff
+    @app.post("/api/batches/<batch_id>/packages/<package_id>/transfer")
+    def api_transfer_package(batch_id: str, package_id: str) -> Any:
+        """把选中的单个 ZIP 包转交到一个新的接手批次（幂等）。"""
+        try:
+            result = manager.transfer_package(batch_id, package_id)
+        except KeyError:
+            return jsonify({"error": "批次或包不存在"}), 404
+        except PermissionError as exc:
+            return jsonify({"error": str(exc), "code": "BATCH_MUST_KEEP_ONE"}), 409
+        status = 200 if result.get("idempotent") else 201
+        return jsonify({"ok": True, **result}), status
+
     # ---------------------------------------------------------------- manifests
     @app.get("/api/batches/<batch_id>/packages/<package_id>/manifest")
     def api_manifest(batch_id: str, package_id: str) -> Any:

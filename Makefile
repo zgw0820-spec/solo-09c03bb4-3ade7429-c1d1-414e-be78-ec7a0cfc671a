@@ -1,4 +1,4 @@
-.PHONY: venv install samples test-scheduler e2e run compose-up compose-down check
+.PHONY: venv install samples test-scheduler test-handoff e2e run compose-up compose-down check
 
 PY ?= python3
 VENV ?= .venv
@@ -21,6 +21,9 @@ check:
 
 test-scheduler:
 	$(PYBIN) tests/test_fair_scheduler.py
+
+test-handoff:
+	$(PYBIN) tests/test_handoff.py
 
 run:
 	$(PYBIN) -m app.server

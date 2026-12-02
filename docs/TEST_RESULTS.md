@@ -1,8 +1,16 @@
 # 实测报告：ZIP SHA-256 批量清单台
 
-- 日期：2026-12-01（沙箱环境，Python 3.11.2，Linux）
+- 日期：2026-12-02（转交功能交付轮，沙箱环境，Python 3.11.2，Linux）
 - 被测代码：`app/`（Flask 3.0.3 + gunicorn 23.0.0，依赖版本见 `requirements.txt`）
-- 原始日志：[`evidence/scheduler-test.log`](evidence/scheduler-test.log)、[`evidence/e2e-check.log`](evidence/e2e-check.log)、[`evidence/compose-config.txt`](evidence/compose-config.txt)
+- 原始日志：[`evidence/scheduler-test.log`](evidence/scheduler-test.log)、
+  [`evidence/handoff-test.log`](evidence/handoff-test.log)、
+  [`evidence/e2e-check.log`](evidence/e2e-check.log)、
+  [`evidence/compose-config.txt`](evidence/compose-config.txt)
+
+> 2026-12-02 新增“单包转交（handoff）”能力，本轮全量复测结果：
+> 调度单测 **10/10**、转交集成测试 **45/45**、端到端 **111/111**，
+> 全部通过；gunicorn 日志无 error/traceback。新增细节见下文 §6。
+> 以下 §1–§5 为 2026-12-01 基线轮记录（数据保持不变）。
 
 ## 1. 验证手段
 
@@ -159,3 +167,69 @@ f868a644…dbe936a0  ./assets/logo.svg          == 服务清单 assets/logo.svg
    worker 干净退出，测试改为收集齐记录后 close + join，计时只取最后任务结束时刻。
 3. **目录条目**：自查发现真实 ZIP 的目录条目会被当成 0 字节文件哈希；
    已在样包计数与建批时过滤 `is_dir`，并新增 H 组回归。
+
+## 6. 单包转交（handoff）实测（2026-12-02 新增）
+
+### 6.1 实现要点回顾
+
+- `FairQueue.rehome(old_key, new_key, new_batch_id)`：把旧包 deque 中
+  **尚未派工**的任务整体搬到新包 deque 并改写 `Task.batch_id`，旧键注销；
+  任务一一移动，队列任务总量不变（不新增/不复制 → 转交不重复派工）。
+- `BatchManager` 新增包级索引 `_package_index`（包 id → Package）与
+  `_package_batch_index`（包 id → 当前批次 id）：worker 取到任务后按
+  **包 id 的当前归属**解析批次，因此转交瞬间已在读取的文件不中断、
+  不重派，完成后直接计入接手批。
+- `transfer_package` 在 `_batches_lock` 内完成“校验 → 建接手批 →
+  rehome → 迁移 Package → 更新索引/幂等表 → 双侧事件”，前置校验
+  （404/409）全部在任何状态变更之前抛出；`_transfers` 保证重复转交
+  返回同一个新批次。
+
+### 6.2 转交集成测试 `tests/test_handoff.py`（45/45 通过）
+
+| 组 | 场景 | 关键断言 |
+| --- | --- | --- |
+| [1] | `FairQueue.rehome` 单元行为 | 搬迁数准确、旧键注销、`batch_id` 改写、队列总量不变、未知旧键返回 0 |
+| [2] | 转交基本语义（beta 带 1 失败） | 新批 `source_batch_id` 回指；原批移除该包且统计总量减少；失败状态、已算摘要、attempts 按 item id 逐项不变；双侧事件与 `via=handoff` 建批记录齐全 |
+| [3] | 原批仅剩一包 | 抛 `PermissionError`、包与统计不变、无转交记录、批次总数不增加 |
+| [4] | **读取途中转交**（delta 8 文件 ×300ms） | 转交瞬间存在 running 文件；接手批 8 文件全 done；**attempts 全为 1（无重派）**；在跑文件完成后归入接手批；原批 alpha 独立完成；worker 仍为 2 个 |
+| [5] | 待派 + 已受理补算随包走（gamma） | 补算入队后立即转交，`rehomed_tasks` 与队列搬迁数一致；接手批补算后齐备（失败项 attempts=2）；JSON 与 SHA256SUMS 均可从接手批下载 |
+| [6] | 幂等（串行 + 并发双击） | 串行重复返回同一新批且 `rehomed=0`；两个线程经 `Barrier` 同时对源批同一包首次转交，只生成一个接手批（一次 201 一次幂等），源批只少一包 |
+| [7] | 新旧批共用两个名额 | 转交后 2 秒窗口内反复采样 `active_slots`，峰值恰为 2 且永不超过 |
+
+### 6.3 端到端新增场景（HTTP，gunicorn 同款入口）
+
+`scripts/e2e_check.py` 在原 73 项基础上新增 I/J 两组共 38 项，
+总计 **111/111 通过**：
+
+- **[I] 读取途中转交**：delta-many + beta 建批（`slow_ms=300`），轮询到
+  delta 出现 running 后调用转交 → 201；断言接手链接 `/?batch=<新批>`、
+  原批立即只剩 beta 且 `total` 由 12 降为 4、接手批 delta 8 文件全 done
+  且 attempts 全 1、摘要与独立 SHA-256 一致、清单 200 可下载；原批 beta
+  的失败保留并可正常补算至 completed；对同一包再次转交 → **200 幂等**、
+  `new_batch_id` 相同、`rehomed_tasks=0`。
+- **[J] 失败项随包转交 + 留一包保护**：gamma（1 失败）转交后接手批仍为
+  1 failed、已算摘要与失败错误信息按 item id 保留；接手人在**新批**补算
+  成功并下载 SHA256SUMS（含固件正确哈希）；源批仅剩 alpha 时再转交 →
+  **409 `BATCH_MUST_KEEP_ONE`**，且 alpha 仍在原批正常完成；不存在的
+  批次/包转交 → 404。
+- 另用真实并发双 `curl` 复核双击：同一转交端点同时两请求，分别得到
+  201 与 200、`new_batch_id` 完全相同、源批只少一个包。
+
+### 6.4 前端核对
+
+- `index.html` 内联脚本经 `node --check` 通过；
+- 首页 HTML 含「📤 转交给另一组」按钮与 `handleTransfer` 逻辑；
+  单包批次按钮自动禁用并提示“原批次至少要保留一个包”；
+- 转交成功后页面渲染接手面板（链接 + 复制 + 打开按钮），当前批次视图
+  自动刷新、被转交包卡片消失；接手批横幅显示来源批次，事件日志新增
+  「转交移出/转交接手」两类记录。
+
+### 6.5 Docker / Compose 状态
+
+本轮未改动 `Dockerfile` 与 `docker-compose.yml`。当前沙箱不存在任何
+docker 二进制（`which docker` 为空），无法实跑 `compose up` 或
+`compose config`；容器启动命令
+`gunicorn -w 1 --threads 8 --worker-class gthread -b 0.0.0.0:8000
+app.server:app` 已在本机 venv 原样运行并通过全部 111 项 E2E。
+基线轮的 compose v2 `config` 校验记录仍保留在
+[`evidence/compose-config.txt`](evidence/compose-config.txt)。

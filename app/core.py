@@ -248,6 +248,12 @@ class Package:
     manifest: Optional[dict[str, Any]] = None
     created_ms: int = field(default_factory=now_ms)
     lock: threading.RLock = field(default_factory=threading.RLock, compare=False, repr=False)
+    # 转交（handoff）跟踪：包被转交后，新批次中同一 Package 对象的
+    # transferred_to_batch_id 记录接手批次；原批次侧由 BatchManager 的
+    # 包索引/转交记录保证幂等。
+    source_batch_id: Optional[str] = None
+    transferred_to_batch_id: Optional[str] = None
+    transferred_ms: Optional[int] = None
 
     def item_by_id(self, item_id: str) -> Optional[FileItem]:
         for it in self.items:
@@ -303,6 +309,10 @@ class Package:
                 "complete": complete,
                 "manifest_ready": complete,
                 "manifest": self.manifest,
+                "source_batch_id": self.source_batch_id,
+                "transferred_to_batch_id": self.transferred_to_batch_id,
+                "transferred_ms": self.transferred_ms,
+                "transferred_at": iso_utc(self.transferred_ms),
                 "items": [it.to_dict() for it in self.items],
             }
 
@@ -316,6 +326,8 @@ class Batch:
     events: list[dict[str, Any]] = field(default_factory=list)
     lock: threading.RLock = field(default_factory=threading.RLock, compare=False, repr=False)
     _event_seq: int = 0
+    # 转交产生的接手批次：记录来源批次 id，供页面标注与接手链接展示
+    source_batch_id: Optional[str] = None
 
     def add_event(self, kind: str, **payload: Any) -> dict[str, Any]:
         with self.lock:
@@ -362,6 +374,7 @@ class Batch:
             "scheduler": scheduler_stats,
             "status": self.status(),
             "counts": self.counts(),
+            "source_batch_id": self.source_batch_id,
             "events": events,
             "packages": [p.to_dict() for p in packages],
         }
@@ -398,6 +411,42 @@ class FairQueue:
         with self._cv:
             self._queues[key].append(task)
             self._cv.notify_all()
+
+    def rehome(self, old_key: str, new_key: str, new_batch_id: str) -> int:
+        """把 ``old_key`` 包队列里**尚未派工**的任务整体搬到 ``new_key``。
+
+        用于“包转交”：只移动队列中等待中的任务（含待派文件与补算入队的
+        失败项），任务对象一一搬迁、不新增也不复制，因此转交本身不会重复
+        派工；已经被 worker 取走、正在读取的任务不在任何队列里，不受影响，
+        会凭包级索引继续算完（见 ``BatchManager._worker_loop``）。
+        每个被搬任务的 ``batch_id`` 改写为新批次，worker 完成后写入新批。
+
+        返回搬迁的任务数。
+        """
+        with self._cv:
+            old = self._queues.get(old_key)
+            if old is None:
+                return 0
+            if new_key not in self._queues:
+                self._queues[new_key] = deque()
+                self._order.append(new_key)
+            moved = 0
+            while old:
+                task = old.popleft()
+                task.batch_id = new_batch_id
+                self._queues[new_key].append(task)
+                moved += 1
+            # 旧包队列已空，从轮询注册表移除，避免空键长期参与扫描；
+            # 名额仍由同一个 FairQueue 的两个 worker 提供，新旧批共用。
+            del self._queues[old_key]
+            if old_key in self._order:
+                self._order.remove(old_key)
+                if self._order:
+                    self._rr %= len(self._order)
+                else:
+                    self._rr = 0
+            self._cv.notify_all()
+            return moved
 
     def acquire(self, worker_id: int) -> Optional[Task]:
         with self._cv:
@@ -472,6 +521,14 @@ class BatchManager:
         self.max_slots = max_slots
         self.batches: dict[str, Batch] = {}
         self._batches_lock = threading.RLock()
+        # 包级索引：包可能在运行中被转交（换批次），而 worker 手里已派工的
+        # Task 仍带旧 batch_id。用“包 id → 批次 id”与“包 id → Package”
+        # 两个全局索引，让正在读取的文件无论包走到哪都能继续算完。
+        self._package_batch_index: dict[str, str] = {}
+        self._package_index: dict[str, Package] = {}
+        # 转交幂等记录：package_id -> 已生成的接手批次 id。
+        # 重复转交同一包直接返回同一个新批次，绝不二次搬迁/重复派工。
+        self._transfers: dict[str, str] = {}
         self.queue = FairQueue(max_slots=max_slots)
 
         self._workers = [
@@ -627,6 +684,8 @@ class BatchManager:
                 )
             with batch.lock:
                 batch.packages[pkg.id] = pkg
+            self._package_batch_index[pkg.id] = batch.id
+            self._package_index[pkg.id] = pkg
             key = self._queue_key(batch.id, pkg.id)
             prepared.append((pkg, key))
             batch.add_event(
@@ -717,6 +776,117 @@ class BatchManager:
             )
         return {"requeued": requeued}
 
+    # -- 转交 --------------------------------------------------------------
+
+    def transfer_package(self, batch_id: str, package_id: str) -> dict[str, Any]:
+        """把一个包从原批次单独转交（handoff）到一个新的接手批次。
+
+        关键语义（与需求逐条对应）：
+
+        * **原批至少留一包**：原批次只剩这一包时拒绝（PermissionError → 409）；
+        * **不重复派工**：待派文件（含已受理补算重新入队的失败项）通过
+          ``FairQueue.rehome`` 整体搬迁，任务一一移动、不新增不复制；
+        * **正在读的继续算**：已被 worker 取走的任务不在队列里，靠包级索引
+          解析当前归属，读完后直接落到接手批次；
+        * **保留摘要与失败状态**：Package 与全部 FileItem 对象原样迁移，
+          done 项的 sha256、failed 项的错误/尝试次数均不触碰；
+        * **幂等**：同一包重复转交返回**同一个**新批次；
+        * **失败仍归原批**：任何前置校验不通过都在改动前抛出，状态不变；
+        * **共用两个名额**：新旧批仍挂在同一个 FairQueue、同一对 worker 上。
+        """
+        with self._batches_lock:
+            # 幂等快路径：该包此前已转交，直接返回同一个接手批次。
+            existing = self._transfers.get(package_id)
+            if existing is not None:
+                new_batch = self.get_batch(existing)
+                return {
+                    "idempotent": True,
+                    "package_id": package_id,
+                    "source_batch_id": batch_id,
+                    "new_batch_id": new_batch.id,
+                    "new_batch": new_batch.to_dict(self.queue.stats()),
+                    "rehomed_tasks": 0,
+                    "handover_url": f"/?batch={new_batch.id}",
+                }
+
+            source_batch = self.get_batch(batch_id)
+            with source_batch.lock:
+                pkg = source_batch.packages.get(package_id)
+                if pkg is None:
+                    raise KeyError(package_id)
+                # 原批必须至少保留一个包，禁止把整批转交空。
+                if len(source_batch.packages) <= 1:
+                    raise PermissionError(
+                        "原批次至少要保留一个 ZIP 包：该批次仅剩这一个包，不能转交"
+                    )
+
+                # 接手批次：独立新批次，沿用原批演示延迟与全部包状态。
+                new_batch = Batch(
+                    id=new_id("batch_", 10),
+                    slow_ms=source_batch.slow_ms,
+                    source_batch_id=source_batch.id,
+                )
+                old_key = self._queue_key(source_batch.id, pkg.id)
+                new_key = self._queue_key(new_batch.id, pkg.id)
+
+                # 1) 搬迁尚未派工的队列任务（待派 + 已受理补算），不重复派工。
+                self.queue.register_package(new_key)
+                rehomed = self.queue.rehome(old_key, new_key, new_batch.id)
+
+                # 2) 包对象整体迁移：文件项、已得摘要、失败状态与尝试记录原样保留。
+                del source_batch.packages[pkg.id]
+                pkg.batch_id = new_batch.id
+                pkg.source_batch_id = source_batch.id
+                pkg.transferred_to_batch_id = new_batch.id
+                pkg.transferred_ms = now_ms()
+                with new_batch.lock:
+                    new_batch.packages[pkg.id] = pkg
+                self.batches[new_batch.id] = new_batch
+
+                # 3) 更新包级索引：worker（含正在读取该包文件的线程）之后
+                #    都按新归属定位批次，正在读的文件继续算完并计入新批。
+                self._package_batch_index[pkg.id] = new_batch.id
+                self._transfers[pkg.id] = new_batch.id
+
+                # 4) 双侧事件，便于审计与页面日志展示。
+                source_batch.add_event(
+                    "package_transferred_out",
+                    package_id=pkg.id,
+                    package_name=pkg.name,
+                    new_batch_id=new_batch.id,
+                    rehomed_tasks=rehomed,
+                )
+                new_batch.add_event(
+                    "package_transferred_in",
+                    package_id=pkg.id,
+                    package_name=pkg.name,
+                    source_batch_id=source_batch.id,
+                    rehomed_tasks=rehomed,
+                )
+                new_batch.add_event(
+                    "batch_created",
+                    batch_id=new_batch.id,
+                    package_count=1,
+                    slow_ms=new_batch.slow_ms,
+                    max_slots=self.max_slots,
+                    via="handoff",
+                    source_batch_id=source_batch.id,
+                )
+
+        # 转交后原批不再统计这份包：counts() 只遍历当前批次内的 packages，
+        # 包已从 source_batch.packages 移除，天然不再计入。
+        return {
+            "idempotent": False,
+            "package_id": package_id,
+            "package_name": pkg.name,
+            "source_batch_id": source_batch.id,
+            "new_batch_id": new_batch.id,
+            "new_batch": new_batch.to_dict(self.queue.stats()),
+            "source_batch": source_batch.to_dict(self.queue.stats()),
+            "rehomed_tasks": rehomed,
+            "handover_url": f"/?batch={new_batch.id}",
+        }
+
     # -- 清单 --------------------------------------------------------------
 
     def manifest_bytes(self, batch_id: str, package_id: str, fmt: str = "json") -> tuple[bytes, str, str]:
@@ -763,11 +933,16 @@ class BatchManager:
             if task is None:
                 break  # 队列关闭（进程退出/测试）
             try:
-                batch = self.batches.get(task.batch_id)
-                if batch is None:
-                    continue
-                pkg = batch.packages.get(task.package_id)
+                # 包可能在任务派工后被转交：以包级索引解析当前归属，
+                # 正在读取的文件不中断、不重派，完成后写入（可能已变更的）
+                # 接手批次；队列里等待的任务则已在转交时随包搬到新队列，
+                # 其 Task.batch_id 也已改写。
+                pkg = self._package_index.get(task.package_id)
                 if pkg is None:
+                    continue
+                current_batch_id = self._package_batch_index.get(task.package_id, task.batch_id)
+                batch = self.batches.get(current_batch_id)
+                if batch is None:
                     continue
                 item = pkg.item_by_id(task.item_id)
                 if item is None:

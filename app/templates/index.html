@@ -147,7 +147,7 @@
 <header class="topbar">
   <div>
     <h1>📦 ZIP 交接包 · SHA-256 批量清单台</h1>
-    <div class="sub">为几份本地 ZIP 样包同时逐文件计算摘要 · 全局 2 个执行名额 · 包级轮询派工 · 失败可定向补算</div>
+    <div class="sub">为几份本地 ZIP 样包同时逐文件计算摘要 · 全局 2 个执行名额 · 包级轮询派工 · 失败可定向补算 · 处理中可把单包转交给另一组</div>
   </div>
   <div class="spacer"></div>
   <div class="health"><span class="dot" id="healthDot"></span><span id="healthText">连接中…</span></div>
@@ -226,6 +226,7 @@
       <div class="note"><b>逐文件 SHA-256</b>直接读取 ZIP 内解压后的字节流分块计算，不落盘解压；同时校验读取字节数与 ZIP 目录大小一致。</div>
       <div class="note"><b>失败只补失败项</b>读取失败的文件标红并保留错误原因；“补算”仅把 failed 文件重新入队，done 摘要原样保留。也可逐行补算单个文件。</div>
       <div class="note"><b>清单齐套才开放</b>每包所有文件 done 后才生成 manifest.json（含路径、大小、SHA-256、生成时间）并开放下载，另附标准 <code>SHA256SUMS</code> 文本。</div>
+      <div class="note"><b>单包转交（handoff）</b>包卡片底部「转交给另一组」会把该 ZIP 单独移到新批次并给出接手链接：待派与已受理补算随包走、正在读的文件继续算完，摘要与失败状态原样保留，转交不重复派工；原批至少留一包，新旧批仍共用这两个名额；重复转交同一包返回同一个新批次。</div>
     </div>
   </section>
 </div>
@@ -483,13 +484,21 @@ function renderBatch(b) {
   };
   const [cls, text] = bannerMap[b.status] || bannerMap.queued;
   banner.appendChild(h("div", "banner " + cls, text));
+  if (b.source_batch_id) {
+    const note = h("div", "banner queued",
+      "🔁 本批次是转交产生的接手批次，来源批次：" + b.source_batch_id +
+      "。失败项可在此补算，摘要齐备后从本页下载清单。");
+    note.style.marginTop = "8px";
+    banner.appendChild(note);
+  }
 
   $("#retryAllBtn").disabled = c.failed === 0;
 
   // 包卡片
   const list = $("#packageList");
   list.innerHTML = "";
-  b.packages.forEach((p) => list.appendChild(renderPackage(p, b.id)));
+  const transferable = b.packages.length > 1;
+  b.packages.forEach((p) => list.appendChild(renderPackage(p, b.id, transferable)));
 
   // 事件日志（只展示最近 40 条，倒序）
   const log = $("#eventLog");
@@ -497,6 +506,7 @@ function renderBatch(b) {
   const evLabel = {
     batch_created: "批次创建", package_queued: "包入队", file_done: "摘要完成",
     file_failed: "读取失败", retry_failed: "补算入队", manifest_ready: "清单就绪",
+    package_transferred_out: "转交移出", package_transferred_in: "转交接手",
   };
   b.events.slice(-40).reverse().forEach((e) => {
     const li = h("li");
@@ -504,6 +514,7 @@ function renderBatch(b) {
     if (e.kind === "file_done") cls = "ev-ok";
     if (e.kind === "file_failed") cls = "ev-err";
     if (e.kind === "retry_failed") cls = "ev-retry";
+    if (e.kind === "package_transferred_out" || e.kind === "package_transferred_in") cls = "ev-retry";
     const t = new Date(e.ts_ms).toLocaleTimeString("zh-CN", { hour12: false });
     let detail = "";
     if (e.kind === "package_queued") detail = `${e.package_name} · ${e.file_count} 个文件` +
@@ -512,14 +523,17 @@ function renderBatch(b) {
     else if (e.kind === "file_failed") detail = `${e.path} 第 ${e.attempt} 次读取失败：${e.error}`;
     else if (e.kind === "retry_failed") detail = `重新入队 ${e.requeued} 个文件` + (e.package_id ? `（包 ${e.package_id}）` : "（全部包）");
     else if (e.kind === "manifest_ready") detail = `${e.package_name} · ${e.file_count} 个文件清单已生成`;
-    else if (e.kind === "batch_created") detail = `${e.package_count} 个包 · 名额 ${e.max_slots} · 延迟 ${e.slow_ms}ms`;
+    else if (e.kind === "batch_created") detail = `${e.package_count} 个包 · 名额 ${e.max_slots} · 延迟 ${e.slow_ms}ms` +
+      (e.via === "handoff" ? ` · 转交接手自 ${e.source_batch_id}` : "");
+    else if (e.kind === "package_transferred_out") detail = `${e.package_name} → 接手批次 ${e.new_batch_id}（随包搬迁待派/补算任务 ${e.rehomed_tasks} 个）`;
+    else if (e.kind === "package_transferred_in") detail = `${e.package_name} ← 来源批次 ${e.source_batch_id}（随包到达待派/补算任务 ${e.rehomed_tasks} 个）`;
     li.appendChild(h("span", cls, `[${t}] ${evLabel[e.kind] || e.kind} `));
     li.appendChild(document.createTextNode(detail));
     log.appendChild(li);
   });
 }
 
-function renderPackage(p, batchId) {
+function renderPackage(p, batchId, transferable) {
   const card = h("div", "pkg-card");
 
   // ---- 头部 ----
@@ -531,6 +545,7 @@ function renderPackage(p, batchId) {
   if (p.complete) badges.appendChild(h("span", "tag ok", "摘要齐备 ✓"));
   if (cc.failed) badges.appendChild(h("span", "tag err", cc.failed + " 失败"));
   if (cc.running) badges.appendChild(h("span", "tag run", cc.running + " 计算中"));
+  if (p.source_batch_id) badges.appendChild(h("span", "tag sample", "转交接手自 " + p.source_batch_id));
   if (p.fault_targets && p.fault_targets.length) {
     badges.appendChild(h("span", "tag fault", "注入: " + p.fault_targets.join(", ")));
   }
@@ -622,6 +637,18 @@ function renderPackage(p, batchId) {
   foot.appendChild(h("span", "spacer"));
   const spacer = h("span"); spacer.style.flex = "1"; foot.appendChild(spacer);
 
+  // 转交按钮：把这一个 ZIP 包移到新接手批次（后端保证原批至少留一包）。
+  // 待派与已受理补算随包走、正在读的继续算；重复点击由后端幂等返回同一批次。
+  const transferBtn = h("button", "btn btn-ghost btn-sm", "📤 转交给另一组");
+  transferBtn.type = "button";
+  transferBtn.dataset.action = "transfer-pkg";
+  transferBtn.dataset.batch = batchId; transferBtn.dataset.pkg = p.id;
+  transferBtn.disabled = !transferable;
+  transferBtn.title = transferable
+    ? "把该包单独移到新批次，并生成接手人可打开的链接"
+    : "原批次至少要保留一个包，仅剩此包时不能转交";
+  foot.appendChild(transferBtn);
+
   if (p.complete) {
     const j = h("a", "btn btn-primary btn-sm", "⬇️ 下载清单 JSON");
     j.href = `/api/batches/${encodeURIComponent(batchId)}/packages/${encodeURIComponent(p.id)}/manifest?format=json`;
@@ -650,6 +677,10 @@ $("#packageList").addEventListener("click", async (e) => {
   const { action, batch, pkg, item } = btn.dataset;
   btn.disabled = true;
   try {
+    if (action === "transfer-pkg") {
+      await handleTransfer(batch, pkg, btn);
+      return;
+    }
     let url;
     if (action === "retry-pkg") url = `/api/batches/${encodeURIComponent(batch)}/packages/${encodeURIComponent(pkg)}/retry`;
     else url = `/api/batches/${encodeURIComponent(batch)}/packages/${encodeURIComponent(pkg)}/items/${encodeURIComponent(item)}/retry`;
@@ -661,6 +692,65 @@ $("#packageList").addEventListener("click", async (e) => {
     btn.disabled = false;
   }
 });
+
+/* ============================== 转交 ============================== */
+async function handleTransfer(batchId, pkgId, btn) {
+  const ok = window.confirm(
+    "把该 ZIP 包单独转交到一个新批次？\n\n" +
+    "· 待派文件与已受理的补算随包转交，正在读取的文件继续算完；\n" +
+    "· 已算出的摘要和失败状态原样保留，转交本身不会重复派工；\n" +
+    "· 原批次至少保留一个包；新批次与原批次继续共用两个执行名额。"
+  );
+  if (!ok) { btn.disabled = false; return; }
+  try {
+    const r = await api(
+      `/api/batches/${encodeURIComponent(batchId)}/packages/${encodeURIComponent(pkgId)}/transfer`,
+      { method: "POST" }
+    );
+    const link = location.origin + r.handover_url;
+    showHandoverPanel(r, link);
+    toast(r.idempotent
+      ? "该包此前已转交，返回同一个接手批次：" + r.new_batch_id
+      : `转交成功：${r.package_name || pkgId} → ${r.new_batch_id}（随包任务 ${r.rehomed_tasks} 个）`);
+    // 原批不再统计这份包：刷新当前批次视图，包卡片会消失。
+    await pollBatch();
+  } catch (err) {
+    toast("转交失败，仍由原批次处理：" + err.message, true);
+    btn.disabled = false;
+  }
+}
+
+function showHandoverPanel(r, link) {
+  let panel = $("#handoverPanel");
+  if (!panel) {
+    panel = h("div", "banner queued");
+    panel.id = "handoverPanel";
+    panel.style.background = "#eef6ff";
+    panel.style.color = "#1b41a8";
+    panel.style.border = "1px solid #c6d4f5";
+    $("#workspace").insertBefore(panel, $("#packageList"));
+  }
+  panel.innerHTML = "";
+  panel.appendChild(h("div", "", "📤 已生成接手批次（可把链接发给接手人）"));
+  const line = h("div", "");
+  line.style.marginTop = "6px";
+  const code = h("code", "", link);
+  code.style.fontFamily = "var(--mono)"; code.style.wordBreak = "break-all";
+  line.appendChild(code);
+  panel.appendChild(line);
+  const btns = h("div", "");
+  btns.style.marginTop = "8px";
+  btns.style.display = "flex"; btns.style.gap = "10px"; btns.style.flexWrap = "wrap";
+  const openBtn = h("a", "btn btn-primary btn-sm", "🔗 打开接手批次");
+  openBtn.href = r.handover_url;
+  const copyBtn = h("button", "btn btn-ghost btn-sm", "📋 复制接手链接");
+  copyBtn.type = "button";
+  copyBtn.addEventListener("click", () => { copyText(link); });
+  btns.append(openBtn, copyBtn);
+  panel.appendChild(btns);
+  panel.appendChild(h("div", "muted",
+    "新批次 id：" + r.new_batch_id + "　·　重复转交同一包始终返回此批次"));
+}
 
 $("#retryAllBtn").addEventListener("click", async (e) => {
   const btn = e.currentTarget;
